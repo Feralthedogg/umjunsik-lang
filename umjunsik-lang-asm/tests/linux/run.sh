@@ -12,6 +12,7 @@ mkdir -p "$tmp"
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
 # Integrated compilation must retain its ELF object and emit a static binary.
+"$build/regalloc-selftest"
 "$build/umjunsik" examples/hello.umm -o "$tmp/hello"
 test "$("$tmp/hello")" = 'Hello, world!'
 test -f "$tmp/hello.o"
@@ -61,9 +62,9 @@ test "$("$tmp/optimizer")" = 6
 expected_strength=$(printf '56\n12\n-7\n0')
 test "$(printf '7\n' | "$tmp/optimizer-strength")" = "$expected_strength"
 objdump -d "$tmp/optimizer-strength.o" > "$tmp/optimizer-strength.dis"
-grep -Eq 'shlq?[[:space:]]+\$0x3,\(%rsp\)' "$tmp/optimizer-strength.dis"
-grep -Eq 'addq?[[:space:]]+%rax,\(%rsp\)' "$tmp/optimizer-strength.dis"
-grep -Eq 'negq?[[:space:]]+\(%rsp\)' "$tmp/optimizer-strength.dis"
+grep -Eq 'shlq?[[:space:]]+\$0x3,%r(8|9|10|11)' "$tmp/optimizer-strength.dis"
+grep -Eq 'addq?[[:space:]]+\$0x5,%r(8|9|10|11)' "$tmp/optimizer-strength.dis"
+grep -Eq 'negq?[[:space:]]+%r(8|9|10|11)' "$tmp/optimizer-strength.dis"
 
 # A READ in the second factor exercises generated call-site stack alignment.
 "$build/umjunsik" tests/programs/call-alignment.umm -o "$tmp/call-alignment"
@@ -71,6 +72,16 @@ test "$(printf '6 7\n' | "$tmp/call-alignment")" = 42
 objdump -d "$tmp/call-alignment.o" > "$tmp/call-alignment.dis"
 grep -Eq 'subq?[[:space:]]+\$0x8,%rsp' "$tmp/call-alignment.dis"
 grep -Eq 'addq?[[:space:]]+\$0x8,%rsp' "$tmp/call-alignment.dis"
+
+# Five ABI-stable registers hold the hottest globals; remaining globals keep
+# using the same data tape. Runtime calls between accesses test preservation.
+"$build/umjunsik" tests/programs/regalloc.umm -o "$tmp/regalloc"
+test "$(printf '1\n2\n3\n4\n5\n6\n7\n8\n' | "$tmp/regalloc")" = 12345678
+objdump -d "$tmp/regalloc.o" > "$tmp/regalloc.dis"
+grep -Eq 'xorq?[[:space:]]+%r12,%r12' "$tmp/regalloc.dis"
+grep -Eq 'xorq?[[:space:]]+%rbp,%rbp' "$tmp/regalloc.dis"
+grep -Eq 'movq?[[:space:]]+%r8,0x28\(%r15\)' "$tmp/regalloc.dis"
+grep -Eq 'movq?[[:space:]]+0x38\(%r15\),%r8' "$tmp/regalloc.dis"
 
 # Signed output, explicit status, tilde units, and full UTF-8 encoding.
 "$build/umjunsik" tests/programs/math.umm -o "$tmp/math"

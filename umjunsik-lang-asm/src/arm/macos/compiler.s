@@ -23,6 +23,9 @@
 .extern _um_print_error
 .extern _um_optimize_ir
 .extern _um_layout_f23
+.extern _um_allocate_global_registers
+.extern _um_lookup_promoted_variable
+.extern _um_regalloc_count
 .extern _um_runtime_start
 .extern _umrt_read_int
 .extern _umrt_print_int
@@ -171,6 +174,19 @@ Llower_lines_done:
     str     x1, [x9]
 
     bl      _c_prepare_runtime_pgo
+    cbnz    x0, Lcompile_fail
+
+    LOAD_ADDR x9, Lc_ir
+    ldr     x0, [x9]
+    LOAD_ADDR x9, Lc_ir_count
+    ldr     x1, [x9]
+    LOAD_ADDR x9, Lc_max_variable
+    ldr     x2, [x9]
+    LOAD_ADDR x9, Lc_pgo_data
+    ldr     x3, [x9]
+    LOAD_ADDR x9, Lc_pgo_size
+    ldr     x4, [x9]
+    bl      _um_allocate_global_registers
     cbnz    x0, Lcompile_fail
 
     // Allocate the IR-index to native-code-offset map used by branch lowering.
@@ -640,62 +656,6 @@ _c_emit_fixup:
     LOAD_W  w0, 0x94000000
 2:
     bl      _c_emit32
-    ldp     x29, x30, [sp], #16
-    ret
-
-// Load variable x0 into generated x0.
-_c_emit_load_variable:
-    stp     x29, x30, [sp, #-16]!
-    mov     x29, sp
-    mov     x9, x0
-    LOAD_ADDR x10, Lc_max_variable
-    ldr     x11, [x10]
-    cmp     x9, x11
-    csel    x11, x9, x11, hi
-    str     x11, [x10]
-    sub     x12, x9, #1
-    cmp     x12, #4095
-    b.hi    1f
-    LOAD_W  w0, 0xf9400260
-    lsl     w12, w12, #10
-    orr     w0, w0, w12
-    bl      _c_emit32
-    b       2f
-1:
-    lsl     x1, x12, #3
-    mov     x0, #1
-    bl      _c_emit_move_imm
-    LOAD_W  w0, 0xf8616a60
-    bl      _c_emit32
-2:
-    ldp     x29, x30, [sp], #16
-    ret
-
-// Store generated x0 into variable x0.
-_c_emit_store_variable:
-    stp     x29, x30, [sp, #-16]!
-    mov     x29, sp
-    mov     x9, x0
-    LOAD_ADDR x10, Lc_max_variable
-    ldr     x11, [x10]
-    cmp     x9, x11
-    csel    x11, x9, x11, hi
-    str     x11, [x10]
-    sub     x12, x9, #1
-    cmp     x12, #4095
-    b.hi    1f
-    LOAD_W  w0, 0xf9000260
-    lsl     w12, w12, #10
-    orr     w0, w0, w12
-    bl      _c_emit32
-    b       2f
-1:
-    lsl     x1, x12, #3
-    mov     x0, #1
-    bl      _c_emit_move_imm
-    LOAD_W  w0, 0xf8216a60
-    bl      _c_emit32
-2:
     ldp     x29, x30, [sp], #16
     ret
 
@@ -1287,61 +1247,274 @@ Llower_operation_return:
     ldp     x29, x30, [sp], #16
     ret
 
-// Emit an in-place addition of an arbitrary constant to the value stack top.
-// Small signed constants use one ADD/SUB-immediate instruction.
-_c_emit_add_const:
+// The generated value stack keeps its four hottest values in x9-x12.  Cache
+// slots are ordered bottom-to-top, while older values remain in 16-byte stack
+// slots.  Calls and control-flow merge points materialize a canonical stack.
+_c_emit_cache_push_slot:
+    LOAD_W  w9, 0xf81f0fe9          // str x9, [sp, #-16]!
+    add     w0, w9, w0
+    b       _c_emit32
+
+_c_emit_cache_pop_slot:
+    LOAD_W  w9, 0xf84107e9          // ldr x9, [sp], #16
+    add     w0, w9, w0
+    b       _c_emit32
+
+// x0=source slot, x1=destination slot.
+_c_emit_cache_move_slot:
+    add     w9, w0, #9
+    add     w10, w1, #9
+    LOAD_W  w0, 0xaa0003e0          // mov xD, xS
+    orr     w0, w0, w9, lsl #16
+    orr     w0, w0, w10
+    b       _c_emit32
+
+_c_cache_prepare_producer:
     stp     x29, x30, [sp, #-16]!
     mov     x29, sp
-    str     x19, [sp, #-16]!
+    cmp     x28, #4
+    b.lo    1f
+    mov     x0, #0
+    bl      _c_emit_cache_push_slot
+    mov     x0, #1
+    mov     x1, #0
+    bl      _c_emit_cache_move_slot
+    mov     x0, #2
+    mov     x1, #1
+    bl      _c_emit_cache_move_slot
+    mov     x0, #3
+    mov     x1, #2
+    bl      _c_emit_cache_move_slot
+    mov     x0, #3
+    b       2f
+1:
+    mov     x0, x28
+    add     x28, x28, #1
+2:
+    ldp     x29, x30, [sp], #16
+    ret
+
+_c_cache_ensure_one:
+    cbnz    x28, 1f
+    stp     x29, x30, [sp, #-16]!
+    mov     x0, #0
+    bl      _c_emit_cache_pop_slot
+    mov     x28, #1
+    ldp     x29, x30, [sp], #16
+1:
+    ret
+
+_c_cache_ensure_two:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    bl      _c_cache_ensure_one
+    cmp     x28, #2
+    b.hs    1f
+    mov     x0, #0
+    mov     x1, #1
+    bl      _c_emit_cache_move_slot
+    mov     x0, #0
+    bl      _c_emit_cache_pop_slot
+    mov     x28, #2
+1:
+    ldp     x29, x30, [sp], #16
+    ret
+
+_c_cache_flush:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #-16]!
+    mov     x19, #0
+1:
+    cmp     x19, x28
+    b.hs    2f
+    mov     x0, x19
+    bl      _c_emit_cache_push_slot
+    add     x19, x19, #1
+    b       1b
+2:
+    mov     x28, #0
+    ldp     x19, x20, [sp], #16
+    ldp     x29, x30, [sp], #16
+    ret
+
+// Spill cached values below the consumed top and return its slot in x0.
+_c_cache_consume_top:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #-16]!
+    bl      _c_cache_ensure_one
+    sub     x20, x28, #1
+    mov     x19, #0
+1:
+    cmp     x19, x20
+    b.hs    2f
+    mov     x0, x19
+    bl      _c_emit_cache_push_slot
+    add     x19, x19, #1
+    b       1b
+2:
+    mov     x0, x20
+    mov     x28, #0
+    ldp     x19, x20, [sp], #16
+    ldp     x29, x30, [sp], #16
+    ret
+
+// Move between generated x0 and one cache slot.
+_c_emit_x0_to_cache_slot:
+    add     w9, w0, #9
+    LOAD_W  w0, 0xaa0003e0
+    orr     w0, w0, w9
+    b       _c_emit32
+
+_c_emit_cache_slot_to_x0:
+    add     w9, w0, #9
+    LOAD_W  w0, 0xaa0003e0
+    orr     w0, w0, w9, lsl #16
+    b       _c_emit32
+
+// x0=one-based variable, x1=cache slot.
+_c_emit_load_variable_slot:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #-16]!
     mov     x19, x0
-    LOAD_W  w0, 0xf94003e0          // ldr x0, [sp]
+    add     x20, x1, #9
+    LOAD_ADDR x10, Lc_max_variable
+    ldr     x11, [x10]
+    cmp     x19, x11
+    csel    x11, x19, x11, hi
+    str     x11, [x10]
+    mov     x0, x19
+    bl      _um_lookup_promoted_variable
+    cbz     x0, Lemit_load_variable_memory
+    LOAD_W  w9, 0xaa0003e0          // mov xCache, xPromoted
+    orr     w9, w9, w0, lsl #16
+    orr     w0, w9, w20
     bl      _c_emit32
-    tbnz    x19, #63, 1f
-    cmp     x19, #4095
+    b       Lemit_load_variable_return
+Lemit_load_variable_memory:
+    sub     x12, x19, #1
+    cmp     x12, #4095
+    b.hi    Lemit_load_variable_wide
+    LOAD_W  w0, 0xf9400260          // ldr xT, [x19, #scaled-offset]
+    lsl     w12, w12, #10
+    orr     w0, w0, w12
+    orr     w0, w0, w20
+    bl      _c_emit32
+    b       Lemit_load_variable_return
+Lemit_load_variable_wide:
+    lsl     x1, x12, #3
+    mov     x0, #16
+    bl      _c_emit_move_imm
+    LOAD_W  w0, 0xf8706a60          // ldr xT, [x19, x16]
+    orr     w0, w0, w20
+    bl      _c_emit32
+Lemit_load_variable_return:
+    ldp     x19, x20, [sp], #16
+    ldp     x29, x30, [sp], #16
+    ret
+
+_c_emit_store_variable_slot:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #-16]!
+    mov     x19, x0
+    add     x20, x1, #9
+    LOAD_ADDR x10, Lc_max_variable
+    ldr     x11, [x10]
+    cmp     x19, x11
+    csel    x11, x19, x11, hi
+    str     x11, [x10]
+    mov     x0, x19
+    bl      _um_lookup_promoted_variable
+    cbz     x0, Lemit_store_variable_memory
+    LOAD_W  w9, 0xaa0003e0          // mov xPromoted, xCache
+    orr     w9, w9, w20, lsl #16
+    orr     w0, w9, w0
+    bl      _c_emit32
+    b       Lemit_store_variable_return
+Lemit_store_variable_memory:
+    sub     x12, x19, #1
+    cmp     x12, #4095
+    b.hi    Lemit_store_variable_wide
+    LOAD_W  w0, 0xf9000260          // str xT, [x19, #scaled-offset]
+    lsl     w12, w12, #10
+    orr     w0, w0, w12
+    orr     w0, w0, w20
+    bl      _c_emit32
+    b       Lemit_store_variable_return
+Lemit_store_variable_wide:
+    lsl     x1, x12, #3
+    mov     x0, #16
+    bl      _c_emit_move_imm
+    LOAD_W  w0, 0xf8306a60          // str xT, [x19, x16]
+    orr     w0, w0, w20
+    bl      _c_emit32
+Lemit_store_variable_return:
+    ldp     x19, x20, [sp], #16
+    ldp     x29, x30, [sp], #16
+    ret
+
+// x0=cache slot, x1=constant.
+_c_emit_add_const_slot:
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #-16]!
+    add     x19, x0, #9
+    mov     x20, x1
+    tbnz    x20, #63, 1f
+    cmp     x20, #4095
     b.hi    2f
     LOAD_W  w0, 0x91000000
-    lsl     w9, w19, #10
+    lsl     w9, w20, #10
     orr     w0, w0, w9
+    orr     w0, w0, w19, lsl #5
+    orr     w0, w0, w19
     bl      _c_emit32
     b       3f
 1:
-    neg     x10, x19
+    neg     x10, x20
     cmp     x10, #4095
     b.hi    2f
     LOAD_W  w0, 0xd1000000
     lsl     w9, w10, #10
     orr     w0, w0, w9
+    orr     w0, w0, w19, lsl #5
+    orr     w0, w0, w19
     bl      _c_emit32
     b       3f
 2:
-    mov     x0, #1
-    mov     x1, x19
+    mov     x0, #16
+    mov     x1, x20
     bl      _c_emit_move_imm
-    LOAD_W  w0, 0x8b010000          // add x0, x0, x1
+    LOAD_W  w0, 0x8b000000
+    mov     w9, #16
+    orr     w0, w0, w9, lsl #16
+    orr     w0, w0, w19, lsl #5
+    orr     w0, w0, w19
     bl      _c_emit32
 3:
-    LOAD_W  w0, 0xf90003e0          // str x0, [sp]
-    bl      _c_emit32
-    ldr     x19, [sp], #16
+    ldp     x19, x20, [sp], #16
     ldp     x29, x30, [sp], #16
     ret
 
-// Emit an in-place multiplication by an arbitrary constant.
-_c_emit_mul_const:
+_c_emit_mul_const_slot:
     stp     x29, x30, [sp, #-16]!
     mov     x29, sp
-    str     x19, [sp, #-16]!
-    mov     x19, x0
-    LOAD_W  w0, 0xf94003e0
-    bl      _c_emit32
-    mov     x0, #1
-    mov     x1, x19
+    stp     x19, x20, [sp, #-16]!
+    add     x19, x0, #9
+    mov     x20, x1
+    mov     x0, #16
+    mov     x1, x20
     bl      _c_emit_move_imm
-    LOAD_W  w0, 0x9b017c00          // mul x0, x0, x1
+    LOAD_W  w0, 0x9b007c00
+    mov     w9, #16
+    orr     w0, w0, w9, lsl #16
+    orr     w0, w0, w19, lsl #5
+    orr     w0, w0, w19
     bl      _c_emit32
-    LOAD_W  w0, 0xf90003e0
-    bl      _c_emit32
-    ldr     x19, [sp], #16
+    ldp     x19, x20, [sp], #16
     ldp     x29, x30, [sp], #16
     ret
 
@@ -1371,8 +1544,9 @@ _c_emit_pgo_increment:
     ldp     x29, x30, [sp], #16
     ret
 
-// Generate ARM64 machine code from Um IR. The generated program uses its own
-// stack as the temporary value stack, so every source expression is balanced.
+// Generate ARM64 machine code from Um IR with a four-register value-stack
+// cache.  Control-flow targets and runtime-call boundaries use canonical stack
+// state, so allocation never changes Um IR semantics.
 _c_codegen_ir:
     stp     x29, x30, [sp, #-16]!
     mov     x29, sp
@@ -1380,13 +1554,7 @@ _c_codegen_ir:
     stp     x21, x22, [sp, #-16]!
     stp     x23, x24, [sp, #-16]!
     stp     x25, x26, [sp, #-16]!
-    str     x27, [sp, #-16]!
-
-    // Materialize __DATA,__data through standard PAGE21/PAGEOFF12 relocations.
-    LOAD_W  w0, 0x90000013
-    bl      _c_emit32
-    LOAD_W  w0, 0x91000273
-    bl      _c_emit32
+    stp     x27, x28, [sp, #-16]!
 
     LOAD_ADDR x9, Lc_ir
     ldr     x19, [x9]
@@ -1394,10 +1562,81 @@ _c_codegen_ir:
     ldr     x20, [x9]
     LOAD_ADDR x9, Lc_ir_offsets
     ldr     x21, [x9]
+    mov     x28, #0
+
+    // Reuse the empty native-offset map as a target bitmap until each entry is
+    // assigned.  Forward and backward edges therefore share one stack form.
+    mov     x9, #0
+Lcodegen_clear_targets:
+    cmp     x9, x20
+    b.hi    Lcodegen_mark_targets
+    str     xzr, [x21, x9, lsl #3]
+    add     x9, x9, #1
+    b       Lcodegen_clear_targets
+Lcodegen_mark_targets:
+    mov     x9, #1
+    str     x9, [x21]
+    mov     x24, #0
+Lcodegen_target_loop:
+    cmp     x24, x20
+    b.hs    Lcodegen_targets_done
+    add     x25, x19, x24, lsl #5
+    ldr     w26, [x25]
+    cmp     w26, #UMIR_JUMP
+    b.ne    1f
+    ldr     x9, [x25, #8]
+    LOAD_ADDR x10, Lc_line_ir
+    ldr     x10, [x10]
+    ldr     x9, [x10, x9, lsl #3]
+    b       4f
+1:
+    cmp     w26, #UMIR_JUMP_IR
+    b.eq    3f
+    cmp     w26, #UMIR_SKIP_NONZERO
+    b.eq    3f
+    cmp     w26, #UMIR_SKIP_ZERO
+    b.ne    5f
+3:
+    ldr     x9, [x25, #8]
+4:
+    cmp     x9, x20
+    b.hi    5f
+    mov     x10, #1
+    str     x10, [x21, x9, lsl #3]
+5:
+    add     x24, x24, #1
+    b       Lcodegen_target_loop
+Lcodegen_targets_done:
+
+    // Materialize __DATA,__data through standard PAGE21/PAGEOFF12 relocations.
+    LOAD_W  w0, 0x90000013
+    bl      _c_emit32
+    LOAD_W  w0, 0x91000273
+    bl      _c_emit32
+
+    // Promoted globals begin with the same zero value as the data tape.
+    LOAD_ADDR x9, _um_regalloc_count
+    ldr     x24, [x9]
+    mov     x25, #0
+Lcodegen_clear_promoted:
+    cmp     x25, x24
+    b.hs    Lcodegen_promoted_ready
+    add     w10, w25, #20
+    LOAD_W  w0, 0xaa1f03e0          // mov xPromoted, xzr
+    orr     w0, w0, w10
+    bl      _c_emit32
+    add     x25, x25, #1
+    b       Lcodegen_clear_promoted
+Lcodegen_promoted_ready:
+
     mov     x22, #0
 Lcodegen_ir_loop:
     cmp     x22, x20
     b.hs    Lcodegen_ir_done
+    ldr     x9, [x21, x22, lsl #3]
+    cbz     x9, 1f
+    bl      _c_cache_flush
+1:
     LOAD_ADDR x9, Lc_code_length
     ldr     x10, [x9]
     str     x10, [x21, x22, lsl #3]
@@ -1413,72 +1652,80 @@ Lcodegen_ir_loop:
 1:
     cmp     w23, #UMIR_CONST
     b.ne    Lcodegen_ir_load
-    mov     x0, #0
+    bl      _c_cache_prepare_producer
+    add     x0, x0, #9
     ldr     x1, [x27, #8]
     bl      _c_emit_move_imm
-    LOAD_W  w0, 0xf81f0fe0          // str x0, [sp, #-16]!
-    bl      _c_emit32
     b       Lcodegen_ir_next
 
 Lcodegen_ir_load:
     cmp     w23, #UMIR_LOAD
     b.ne    Lcodegen_ir_read
     ldr     x0, [x27, #8]
-    bl      _c_emit_load_variable
-    LOAD_W  w0, 0xf81f0fe0
-    bl      _c_emit32
+    bl      _c_cache_prepare_producer
+    mov     x1, x0
+    ldr     x0, [x27, #8]
+    bl      _c_emit_load_variable_slot
     b       Lcodegen_ir_next
 
 Lcodegen_ir_read:
     cmp     w23, #UMIR_READ
     b.ne    Lcodegen_ir_add
+    bl      _c_cache_flush
     mov     x0, #FIX_READ
     mov     x1, #0
     bl      _c_emit_fixup
-    LOAD_W  w0, 0xf81f0fe0
-    bl      _c_emit32
+    bl      _c_cache_prepare_producer
+    bl      _c_emit_x0_to_cache_slot
     b       Lcodegen_ir_next
 
 Lcodegen_ir_add:
     cmp     w23, #UMIR_ADD
     b.ne    Lcodegen_ir_mul
-    LOAD_W  w0, 0xf84107e1          // ldr x1, [sp], #16
+    bl      _c_cache_ensure_two
+    sub     w9, w28, #2
+    add     w9, w9, #9
+    sub     w10, w28, #1
+    add     w10, w10, #9
+    LOAD_W  w0, 0x8b000000          // add xLower, xLower, xTop
+    orr     w0, w0, w10, lsl #16
+    orr     w0, w0, w9, lsl #5
+    orr     w0, w0, w9
     bl      _c_emit32
-    LOAD_W  w0, 0xf94003e0          // ldr x0, [sp]
-    bl      _c_emit32
-    LOAD_W  w0, 0x8b000020          // add x0, x1, x0
-    bl      _c_emit32
-    LOAD_W  w0, 0xf90003e0          // str x0, [sp]
-    bl      _c_emit32
+    sub     x28, x28, #1
     b       Lcodegen_ir_next
 
 Lcodegen_ir_mul:
     cmp     w23, #UMIR_MUL
     b.ne    Lcodegen_ir_store
-    LOAD_W  w0, 0xf84107e1
+    bl      _c_cache_ensure_two
+    sub     w9, w28, #2
+    add     w9, w9, #9
+    sub     w10, w28, #1
+    add     w10, w10, #9
+    LOAD_W  w0, 0x9b007c00          // mul xLower, xLower, xTop
+    orr     w0, w0, w10, lsl #16
+    orr     w0, w0, w9, lsl #5
+    orr     w0, w0, w9
     bl      _c_emit32
-    LOAD_W  w0, 0xf94003e0
-    bl      _c_emit32
-    LOAD_W  w0, 0x9b007c20          // mul x0, x1, x0
-    bl      _c_emit32
-    LOAD_W  w0, 0xf90003e0
-    bl      _c_emit32
+    sub     x28, x28, #1
     b       Lcodegen_ir_next
 
 Lcodegen_ir_store:
     cmp     w23, #UMIR_STORE
     b.ne    Lcodegen_ir_print_int
-    LOAD_W  w0, 0xf84107e0          // ldr x0, [sp], #16
-    bl      _c_emit32
+    bl      _c_cache_ensure_one
+    sub     x1, x28, #1
     ldr     x0, [x27, #8]
-    bl      _c_emit_store_variable
+    bl      _c_emit_store_variable_slot
+    sub     x28, x28, #1
     b       Lcodegen_ir_next
 
 Lcodegen_ir_print_int:
     cmp     w23, #UMIR_PRINT_INT
     b.ne    Lcodegen_ir_print_char
-    LOAD_W  w0, 0xf84107e0
-    bl      _c_emit32
+    bl      _c_cache_consume_top
+    bl      _c_emit_cache_slot_to_x0
     mov     x0, #FIX_PRINT_INT
     mov     x1, #0
     bl      _c_emit_fixup
@@ -1487,8 +1734,8 @@ Lcodegen_ir_print_int:
 Lcodegen_ir_print_char:
     cmp     w23, #UMIR_PRINT_CHAR
     b.ne    Lcodegen_ir_jump
-    LOAD_W  w0, 0xf84107e0
-    bl      _c_emit32
+    bl      _c_cache_consume_top
+    bl      _c_emit_cache_slot_to_x0
     mov     x0, #FIX_PRINT_CHAR
     mov     x1, #0
     bl      _c_emit_fixup
@@ -1497,6 +1744,7 @@ Lcodegen_ir_print_char:
 Lcodegen_ir_jump:
     cmp     w23, #UMIR_JUMP
     b.ne    Lcodegen_ir_jump_ir
+    bl      _c_cache_flush
     ldr     x9, [x27, #8]
     LOAD_ADDR x10, Lc_line_ir
     ldr     x10, [x10]
@@ -1508,6 +1756,7 @@ Lcodegen_ir_jump:
 Lcodegen_ir_jump_ir:
     cmp     w23, #UMIR_JUMP_IR
     b.ne    Lcodegen_ir_skip
+    bl      _c_cache_flush
     mov     x0, #FIX_IR
     ldr     x1, [x27, #8]
     bl      _c_emit_fixup
@@ -1516,13 +1765,14 @@ Lcodegen_ir_jump_ir:
 Lcodegen_ir_skip:
     cmp     w23, #UMIR_SKIP_NONZERO
     b.ne    Lcodegen_ir_skip_zero
-    LOAD_W  w0, 0xf84107e0
-    bl      _c_emit32
+    bl      _c_cache_consume_top
+    add     x23, x0, #9
     ldr     x25, [x27, #UMIR_PGO_EDGE0_OFFSET]
     ldr     x26, [x27, #UMIR_PGO_EDGE1_OFFSET]
     LOAD_ADDR x9, Lc_code_length
     ldr     x24, [x9]
-    LOAD_W  w0, 0xb4000000          // cbz x0, local fallthrough counter
+    LOAD_W  w0, 0xb4000000          // cbz xCache, local fallthrough counter
+    orr     w0, w0, w23
     bl      _c_emit32
     mov     x0, x25
     bl      _c_emit_pgo_increment
@@ -1540,13 +1790,14 @@ Lcodegen_ir_skip:
 Lcodegen_ir_skip_zero:
     cmp     w23, #UMIR_SKIP_ZERO
     b.ne    Lcodegen_ir_exit
-    LOAD_W  w0, 0xf84107e0
-    bl      _c_emit32
+    bl      _c_cache_consume_top
+    add     x23, x0, #9
     ldr     x25, [x27, #UMIR_PGO_EDGE0_OFFSET]
     ldr     x26, [x27, #UMIR_PGO_EDGE1_OFFSET]
     LOAD_ADDR x9, Lc_code_length
     ldr     x24, [x9]
-    LOAD_W  w0, 0xb5000000          // cbnz x0, local fallthrough counter
+    LOAD_W  w0, 0xb5000000          // cbnz xCache, local fallthrough counter
+    orr     w0, w0, w23
     bl      _c_emit32
     mov     x0, x25
     bl      _c_emit_pgo_increment
@@ -1564,8 +1815,8 @@ Lcodegen_ir_skip_zero:
 Lcodegen_ir_exit:
     cmp     w23, #UMIR_EXIT
     b.ne    Lcodegen_ir_drop
-    LOAD_W  w0, 0xf84107e0
-    bl      _c_emit32
+    bl      _c_cache_consume_top
+    bl      _c_emit_cache_slot_to_x0
     LOAD_W  w0, 0xaa1303e1          // mov x1, x19
     bl      _c_emit32
     mov     x0, #2
@@ -1588,6 +1839,10 @@ Lcodegen_ir_exit:
 Lcodegen_ir_drop:
     cmp     w23, #UMIR_DROP
     b.ne    Lcodegen_ir_neg
+    cbz     x28, 1f
+    sub     x28, x28, #1
+    b       Lcodegen_ir_next
+1:
     LOAD_W  w0, 0x910043ff          // add sp, sp, #16
     bl      _c_emit32
     b       Lcodegen_ir_next
@@ -1595,47 +1850,59 @@ Lcodegen_ir_drop:
 Lcodegen_ir_neg:
     cmp     w23, #UMIR_NEG
     b.ne    Lcodegen_ir_shift
-    LOAD_W  w0, 0xf94003e0
-    bl      _c_emit32
-    LOAD_W  w0, 0xcb0003e0          // neg x0, x0
-    bl      _c_emit32
-    LOAD_W  w0, 0xf90003e0
+    bl      _c_cache_ensure_one
+    sub     w9, w28, #1
+    add     w9, w9, #9
+    LOAD_W  w0, 0xcb0003e0          // neg xCache, xCache
+    orr     w0, w0, w9, lsl #16
+    orr     w0, w0, w9
     bl      _c_emit32
     b       Lcodegen_ir_next
 
 Lcodegen_ir_shift:
     cmp     w23, #UMIR_SHL
     b.ne    Lcodegen_ir_zero
-    LOAD_W  w0, 0xf94003e0
-    bl      _c_emit32
-    mov     x0, #1
+    bl      _c_cache_ensure_one
+    mov     x0, #16
     ldr     x1, [x27, #8]
     bl      _c_emit_move_imm
-    LOAD_W  w0, 0x9ac12000          // lslv x0, x0, x1
-    bl      _c_emit32
-    LOAD_W  w0, 0xf90003e0
+    sub     w9, w28, #1
+    add     w9, w9, #9
+    LOAD_W  w0, 0x9ac02000          // lslv xCache, xCache, x16
+    mov     w10, #16
+    orr     w0, w0, w10, lsl #16
+    orr     w0, w0, w9, lsl #5
+    orr     w0, w0, w9
     bl      _c_emit32
     b       Lcodegen_ir_next
 
 Lcodegen_ir_zero:
     cmp     w23, #UMIR_ZERO
     b.ne    Lcodegen_ir_add_const
-    LOAD_W  w0, 0xf90003ff          // str xzr, [sp]
+    bl      _c_cache_ensure_one
+    sub     w9, w28, #1
+    add     w9, w9, #9
+    LOAD_W  w0, 0xaa1f03e0          // mov xCache, xzr
+    orr     w0, w0, w9
     bl      _c_emit32
     b       Lcodegen_ir_next
 
 Lcodegen_ir_add_const:
     cmp     w23, #UMIR_ADD_CONST
     b.ne    Lcodegen_ir_mul_const
-    ldr     x0, [x27, #8]
-    bl      _c_emit_add_const
+    bl      _c_cache_ensure_one
+    sub     x0, x28, #1
+    ldr     x1, [x27, #8]
+    bl      _c_emit_add_const_slot
     b       Lcodegen_ir_next
 
 Lcodegen_ir_mul_const:
     cmp     w23, #UMIR_MUL_CONST
     b.ne    Lcodegen_ir_fail
-    ldr     x0, [x27, #8]
-    bl      _c_emit_mul_const
+    bl      _c_cache_ensure_one
+    sub     x0, x28, #1
+    ldr     x1, [x27, #8]
+    bl      _c_emit_mul_const_slot
     b       Lcodegen_ir_next
 
 Lcodegen_ir_next:
@@ -1645,6 +1912,7 @@ Lcodegen_ir_next:
     add     x22, x22, #1
     b       Lcodegen_ir_loop
 Lcodegen_ir_done:
+    bl      _c_cache_flush
     LOAD_ADDR x9, Lc_code_length
     ldr     x10, [x9]
     str     x10, [x21, x20, lsl #3]
@@ -1655,7 +1923,7 @@ Lcodegen_ir_fail:
 Lcodegen_ir_return_fail:
     mov     x0, #1
 Lcodegen_ir_return:
-    ldr     x27, [sp], #16
+    ldp     x27, x28, [sp], #16
     ldp     x25, x26, [sp], #16
     ldp     x23, x24, [sp], #16
     ldp     x21, x22, [sp], #16

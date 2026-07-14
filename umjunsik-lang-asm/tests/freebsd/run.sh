@@ -12,6 +12,9 @@ driver="$root/$build/umjunsik"
 compiler="$root/$build/umjunsik-cc"
 linker="$root/$build/umjunsik-ld"
 selftest="$root/$build/layout-f23-selftest"
+regalloc_selftest="$root/$build/regalloc-selftest"
+
+"$regalloc_selftest"
 
 "$driver" examples/hello.umm -o "$tmp/hello"
 file "$tmp/hello.o" | grep -q 'ELF 64-bit LSB relocatable, x86-64.*FreeBSD'
@@ -33,6 +36,9 @@ printf '4\n5\n' | "$tmp/addition" >/dev/null
 cp "$tmp/addition.umpgo" "$tmp/pgo-collected.umpgo"
 "$driver" examples/addition.umm -o "$tmp/addition"
 cmp "$tmp/pgo-collected.umpgo" "$tmp/addition.umpgo"
+
+"$driver" tests/programs/regalloc.umm -o "$tmp/regalloc"
+test "$(printf '1\n2\n3\n4\n5\n6\n7\n8\n' | "$tmp/regalloc")" = '12345678'
 
 "$driver" tests/programs/unicode.umm -o "$tmp/unicode"
 test "$("$tmp/unicode")" = '엄🙂€'

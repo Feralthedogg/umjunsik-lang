@@ -16,6 +16,9 @@ driver="$build/umjunsik"
 compiler="$build/umjunsik-cc"
 linker="$build/umjunsik-ld"
 selftest="$build/layout-f23-selftest"
+regalloc_selftest="$build/regalloc-selftest"
+
+"$regalloc_selftest"
 
 "$driver" examples/hello.umm -o "$tmp/hello"
 test "$("$tmp/hello")" = 'Hello, world!'
@@ -38,6 +41,9 @@ printf '4\n5\n' | "$tmp/addition" >/dev/null
 cp "$tmp/addition.umpgo" "$tmp/pgo-collected.umpgo"
 "$driver" examples/addition.umm -o "$tmp/addition"
 cmp "$tmp/pgo-collected.umpgo" "$tmp/addition.umpgo"
+
+"$driver" tests/programs/regalloc.umm -o "$tmp/regalloc"
+test "$(printf '1\n2\n3\n4\n5\n6\n7\n8\n' | "$tmp/regalloc")" = '12345678'
 
 "$driver" tests/programs/unicode.umm -o "$tmp/unicode"
 test "$("$tmp/unicode")" = '엄🙂€'

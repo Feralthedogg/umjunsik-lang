@@ -21,6 +21,9 @@ driver="$root/$build/umjunsik.exe"
 compiler="$root/$build/umjunsik-cc.exe"
 linker="$root/$build/umjunsik-ld.exe"
 selftest="$root/$build/layout-f23-selftest.exe"
+regalloc_selftest="$root/$build/regalloc-selftest.exe"
+
+run "$regalloc_selftest"
 
 run "$driver" examples/hello.umm -o "$tmp/hello.exe"
 test -f "$tmp/hello.exe.o"
@@ -45,6 +48,16 @@ cp "$tmp/addition.exe.umpgo" "$tmp/pgo-collected.umpgo"
 run "$driver" examples/addition.umm -o "$tmp/addition.exe"
 cmp "$tmp/pgo-collected.umpgo" "$tmp/addition.exe.umpgo"
 test "$(printf '6\n7\n' | run "$tmp/addition.exe")" = '13'
+
+# Generated PE entry code aligns the incoming stack before runtime calls, and
+# promoted globals remain live across Win32-backed input/output routines.
+run "$driver" tests/programs/regalloc.umm -o "$tmp/regalloc.exe"
+test "$(printf '1\n2\n3\n4\n5\n6\n7\n8\n' | run "$tmp/regalloc.exe")" = '12345678'
+"$objdump_tool" -d "$tmp/regalloc.exe.o" >"$tmp/regalloc.dis"
+grep -Eq 'andq?[[:space:]]+\$0xfffffffffffffff0,%rsp' "$tmp/regalloc.dis"
+grep -Eq 'xorq?[[:space:]]+%r12,%r12' "$tmp/regalloc.dis"
+grep -Eq 'xorq?[[:space:]]+%rbp,%rbp' "$tmp/regalloc.dis"
+grep -Eq 'movq?[[:space:]]+%r8,0x28\(%r15\)' "$tmp/regalloc.dis"
 
 run "$driver" tests/programs/unicode.umm -o "$tmp/unicode.exe"
 test "$(run "$tmp/unicode.exe")" = '엄🙂€'

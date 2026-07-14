@@ -40,7 +40,7 @@ build/linux-x86_64/umjunsik-ld build/hello.o -o build/hello
 
 ## PGO
 
-첫 컴파일에서 출력 파일 옆에 `.umpgo`가 생성됩니다. 프로그램을 실행하면 edge count가 자동으로 누적되고, 같은 출력 경로로 다시 컴파일할 때 Um IR 최적화와 블록 배치에 자동 적용됩니다.
+첫 컴파일에서 출력 파일 옆에 `.umpgo`가 생성됩니다. 프로그램을 실행하면 edge count가 자동으로 누적되고, 같은 출력 경로로 다시 컴파일할 때 Um IR 최적화, 레지스터 할당, 블록 배치에 자동 적용됩니다.
 
 ## 소스 구조
 

@@ -12,6 +12,7 @@ DRIVER="$BUILD/umjunsik"
 COMPILER="$BUILD/umjunsik-cc"
 LINKER="$BUILD/umjunsik-ld"
 LAYOUT_SELFTEST="$BUILD/layout-f23-selftest"
+REGALLOC_SELFTEST="$BUILD/regalloc-selftest"
 TEMP=$(mktemp -d "${TMPDIR:-/tmp}/umjunsik-arm.XXXXXX")
 trap 'rm -rf "$TEMP"' EXIT HUP INT TERM
 
@@ -23,6 +24,7 @@ fail() {
 # The assembly-only late-layout harness verifies block/edge identity, the
 # built-in exact 2-of-8 certificate, and original-score non-regression.
 "$LAYOUT_SELFTEST" || fail "F23 배치 인증 자체 테스트에 실패했습니다."
+"$REGALLOC_SELFTEST" || fail "PGO 전역 레지스터 할당 자체 테스트에 실패했습니다."
 
 # Both bounded-layout cutoffs must remain successful compiler integration
 # paths. They publish a zero-edge template, validate it on a second call, and
@@ -216,7 +218,18 @@ grep -q '^사용법:' "$TEMP/obsolete.err" || fail "폐기된 PGO 옵션 진단�
 [ "$(printf '0\n5\n' | "$TEMP/addition")" = "5" ] || fail "회전된 루프 배치가 0 입력 경로를 손상했습니다."
 otool -tvV "$TEMP/addition.o" >"$TEMP/addition.dis"
 grep -q '^.*b[[:space:]].*0x' "$TEMP/addition.dis" || fail "late 배치가 루프 진입 분기를 보존하지 않았습니다."
-grep -q 'cbnz.*x0' "$TEMP/addition.dis" || fail "late 배치가 루프 조건을 보존하지 않았습니다."
+grep -Eq 'cbz.*x(9|10|11|12)' "$TEMP/addition.dis" || fail "late 배치가 레지스터 할당된 루프 조건을 보존하지 않았습니다."
+
+# The hottest seven globals live in call-preserved registers. The eighth
+# variable proves that bounded allocation falls back to the data tape.
+"$DRIVER" tests/programs/regalloc.umm -o "$TEMP/regalloc"
+REGALLOC_OUTPUT=$(printf '1\n2\n3\n4\n5\n6\n7\n8\n' | "$TEMP/regalloc")
+[ "$REGALLOC_OUTPUT" = "12345678" ] || fail "전역 레지스터 승격이 호출 경계에서 값을 보존하지 못했습니다."
+otool -tvV "$TEMP/regalloc.o" >"$TEMP/regalloc.dis"
+grep -Eq 'mov[[:space:]]+x20, xzr' "$TEMP/regalloc.dis" || fail "x20 전역 승격 초기화가 없습니다."
+grep -Eq 'mov[[:space:]]+x26, xzr' "$TEMP/regalloc.dis" || fail "x26 전역 승격 초기화가 없습니다."
+grep -Eq 'str[[:space:]]+x9, \[x19, #0x38\]' "$TEMP/regalloc.dis" || fail "Top-7 초과 변수의 메모리 폴백이 없습니다."
+grep -Eq 'ldr[[:space:]]+x9, \[x19, #0x38\]' "$TEMP/regalloc.dis" || fail "Top-7 초과 변수의 메모리 복원이 없습니다."
 
 # Signed integer output and explicit process exit status.
 "$DRIVER" tests/programs/math.umm -o "$TEMP/math"
@@ -249,9 +262,9 @@ OPT_OUTPUT=$(printf '7\n' | "$TEMP/optimizer-strength")
 OPT_EXPECTED=$(printf '56\n12\n-7\n0')
 [ "$OPT_OUTPUT" = "$OPT_EXPECTED" ] || fail "강도 감소 산술 결과가 다릅니다."
 otool -tvV "$TEMP/optimizer-strength.o" >"$TEMP/optimizer-strength.dis"
-grep -q 'lsl.*x0, x0, x1' "$TEMP/optimizer-strength.dis" || fail "2의 거듭제곱 곱셈이 강도 감소되지 않았습니다."
-grep -q 'add.*x0, x0, #0x5' "$TEMP/optimizer-strength.dis" || fail "상수 덧셈이 융합되지 않았습니다."
-grep -q 'neg.*x0, x0' "$TEMP/optimizer-strength.dis" || fail "-1 곱셈이 단순화되지 않았습니다."
+grep -Eq 'lsl.*x(9|10|11|12), x(9|10|11|12), x16' "$TEMP/optimizer-strength.dis" || fail "2의 거듭제곱 곱셈이 레지스터에서 강도 감소되지 않았습니다."
+grep -Eq 'add.*x(9|10|11|12), x(9|10|11|12), #0x5' "$TEMP/optimizer-strength.dis" || fail "상수 덧셈이 레지스터에서 융합되지 않았습니다."
+grep -Eq 'neg.*x(9|10|11|12), x(9|10|11|12)' "$TEMP/optimizer-strength.dis" || fail "-1 곱셈이 레지스터 연산으로 단순화되지 않았습니다."
 
 # The front end must reject non-language operations with a precise line number.
 if "$COMPILER" tests/programs/invalid.umm -o "$TEMP/invalid.o" 2>"$TEMP/invalid.err"; then

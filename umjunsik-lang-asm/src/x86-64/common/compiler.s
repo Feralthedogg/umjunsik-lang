@@ -13,6 +13,7 @@
 .extern um_getcwd
 .extern um_optimize_ir
 .extern um_layout_f23
+.extern um_allocate_global_registers
 .extern um_codegen_ir
 .extern um_append_runtime_and_patch
 .extern um_write_object
@@ -144,7 +145,21 @@ Lcompile_lower_done:
     jmp     Lcompile_fail
 3:
 
-    leaq    1(%rdx), %rdi
+    movq    lc_ir(%rip), %rdi
+    movq    lc_ir_count(%rip), %rsi
+    movq    lc_max_variable(%rip), %rdx
+    movq    lc_pgo_data(%rip), %rcx
+    movq    lc_pgo_size(%rip), %r8
+    call    um_allocate_global_registers
+    testl   %eax, %eax
+    jz      3f
+    leaq    regalloc_error_text(%rip), %rdi
+    call    fail_message
+    jmp     Lcompile_fail
+3:
+
+    movq    lc_ir_count(%rip), %rdi
+    incq    %rdi
     shlq    $3, %rdi
     call    um_alloc
     testq   %rax, %rax
@@ -1173,6 +1188,7 @@ compile_error_text: .asciz "오류: 엄랭 소스가 올바르지 않거나 출�
 pgo_error_text:     .asciz "오류: UMPGO 프로필이 올바르지 않거나 호환되지 않습니다.\n"
 pgo_template_error_text: .asciz "오류: UMPGO 템플릿을 쓸 수 없습니다.\n"
 runtime_pgo_error_text: .asciz "오류: 실행 시 PGO 데이터를 구성할 수 없습니다.\n"
+regalloc_error_text: .asciz "오류: 전역 변수 레지스터를 할당할 수 없습니다.\n"
 codegen_error_text: .asciz "오류: x86-64 기계어를 생성할 수 없습니다.\n"
 runtime_error_text: .asciz "오류: 실행 시간 코드를 연결할 수 없습니다.\n"
 object_error_text: .asciz "오류: x86-64 오브젝트를 쓸 수 없습니다.\n"

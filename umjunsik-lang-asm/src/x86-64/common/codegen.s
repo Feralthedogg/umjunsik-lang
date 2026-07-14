@@ -60,6 +60,9 @@
 .extern lc_pgo_offset
 .extern lc_pgo_path_offset
 .extern lc_data_size
+.extern um_lookup_promoted_variable
+.extern um_regalloc_count
+.extern um_regalloc_registers
 .ifdef UM_OPENBSD_TARGET
 .extern um_runtime_syscall_table
 .extern um_runtime_syscall_count
@@ -149,6 +152,530 @@ emit_runtime_call:
     addq    $24, %rsp
     ret
 
+# The native value stack keeps its four hottest values in r8-r11.  Values are
+# ordered bottom-to-top across those registers; older values stay on RSP.  All
+# helpers below are private to um_codegen_ir and use its frame-local cache count.
+codegen_emit_push_slot:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movl    $0x41, %edi
+    call    emit8
+    leal    0x50(%r8), %edi
+    call    emit8
+    addq    $8, %rsp
+    ret
+
+codegen_emit_pop_slot:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movl    $0x41, %edi
+    call    emit8
+    leal    0x58(%r8), %edi
+    call    emit8
+    addq    $8, %rsp
+    ret
+
+# EDI=source slot, ESI=destination slot.
+codegen_emit_move_slot:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movl    %esi, %r9d
+    movl    $0x4d, %edi
+    call    emit8
+    movl    $0x89, %edi
+    call    emit8
+    leal    0xc0(%r9,%r8,8), %edi
+    call    emit8
+    addq    $8, %rsp
+    ret
+
+# Return a cache slot for a new value.  A full cache spills its oldest value.
+codegen_prepare_producer:
+    subq    $8, %rsp
+    movq    -72(%rbp), %rax
+    cmpq    $4, %rax
+    jb      .Lcache_producer_free
+    xorl    %edi, %edi
+    call    codegen_emit_push_slot
+    movl    $1, %edi
+    xorl    %esi, %esi
+    call    codegen_emit_move_slot
+    movl    $2, %edi
+    movl    $1, %esi
+    call    codegen_emit_move_slot
+    movl    $3, %edi
+    movl    $2, %esi
+    call    codegen_emit_move_slot
+    movl    $3, %eax
+    jmp     .Lcache_producer_return
+.Lcache_producer_free:
+    incq    -72(%rbp)
+.Lcache_producer_return:
+    addq    $8, %rsp
+    ret
+
+# Refill the cache from RSP only when an operation needs a spilled operand.
+codegen_ensure_one:
+    cmpq    $0, -72(%rbp)
+    jne     .Lcache_one_return
+    subq    $8, %rsp
+    xorl    %edi, %edi
+    call    codegen_emit_pop_slot
+    movq    $1, -72(%rbp)
+    addq    $8, %rsp
+.Lcache_one_return:
+    ret
+
+codegen_ensure_two:
+    subq    $8, %rsp
+    call    codegen_ensure_one
+    cmpq    $2, -72(%rbp)
+    jae     .Lcache_two_return
+    xorl    %edi, %edi
+    movl    $1, %esi
+    call    codegen_emit_move_slot
+    xorl    %edi, %edi
+    call    codegen_emit_pop_slot
+    movq    $2, -72(%rbp)
+.Lcache_two_return:
+    addq    $8, %rsp
+    ret
+
+# Materialize the complete virtual stack at control-flow merge points.
+codegen_flush_cache:
+    pushq   %r12
+    xorq    %r12, %r12
+.Lcache_flush_loop:
+    cmpq    -72(%rbp), %r12
+    jae     .Lcache_flush_done
+    movl    %r12d, %edi
+    call    codegen_emit_push_slot
+    incq    %r12
+    jmp     .Lcache_flush_loop
+.Lcache_flush_done:
+    movq    $0, -72(%rbp)
+    popq    %r12
+    ret
+
+# Spill every cached value below the top and return the consumed top slot.
+codegen_consume_top:
+    pushq   %r12
+    call    codegen_ensure_one
+    movq    -72(%rbp), %r12
+    decq    %r12
+    cmpq    $0, %r12
+    je      .Lcache_consume_done
+    xorl    %edi, %edi
+    call    codegen_emit_push_slot
+    cmpq    $1, %r12
+    je      .Lcache_consume_done
+    movl    $1, %edi
+    call    codegen_emit_push_slot
+    cmpq    $2, %r12
+    je      .Lcache_consume_done
+    movl    $2, %edi
+    call    codegen_emit_push_slot
+.Lcache_consume_done:
+    movl    %r12d, %eax
+    movq    $0, -72(%rbp)
+    popq    %r12
+    ret
+
+# EDI=slot, RSI=64-bit immediate.
+codegen_emit_move_imm_slot:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movq    %rsi, %r9
+    testq   %r9, %r9
+    jz      .Lcache_imm_zero
+    movslq  %r9d, %rax
+    cmpq    %r9, %rax
+    jne     .Lcache_imm_wide
+    movl    $0x49, %edi
+    call    emit8
+    movl    $0xc7, %edi
+    call    emit8
+    leal    0xc0(%r8), %edi
+    call    emit8
+    movl    %r9d, %edi
+    call    emit32
+    jmp     .Lcache_imm_return
+.Lcache_imm_zero:
+    movl    $0x4d, %edi
+    call    emit8
+    movl    $0x31, %edi
+    call    emit8
+    leal    0xc0(%r8,%r8,8), %edi
+    call    emit8
+    jmp     .Lcache_imm_return
+.Lcache_imm_wide:
+    movl    $0x49, %edi
+    call    emit8
+    leal    0xb8(%r8), %edi
+    call    emit8
+    movq    %r9, %rdi
+    call    emit64
+.Lcache_imm_return:
+    addq    $8, %rsp
+    ret
+
+# EDI=slot, ESI=variable byte displacement.
+codegen_emit_load_slot:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movl    %esi, %r9d
+    movl    $0x4d, %edi
+    call    emit8
+    movl    $0x8b, %edi
+    call    emit8
+    leal    0x87(,%r8,8), %edi
+    call    emit8
+    movl    %r9d, %edi
+    call    emit32
+    addq    $8, %rsp
+    ret
+
+codegen_emit_store_slot:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movl    %esi, %r9d
+    movl    $0x4d, %edi
+    call    emit8
+    movl    $0x89, %edi
+    call    emit8
+    leal    0x87(,%r8,8), %edi
+    call    emit8
+    movl    %r9d, %edi
+    call    emit32
+    addq    $8, %rsp
+    ret
+
+# EDI=generated physical register, ESI=cache slot (r8-r11).
+codegen_emit_physical_to_slot:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movl    %esi, %r9d
+    movl    $0x49, %edi
+    cmpl    $8, %r8d
+    jb      1f
+    orl     $0x04, %edi
+1:
+    call    emit8
+    movl    $0x89, %edi
+    call    emit8
+    andl    $7, %r8d
+    leal    0xc0(%r9,%r8,8), %edi
+    call    emit8
+    addq    $8, %rsp
+    ret
+
+# EDI=cache slot (r8-r11), ESI=generated physical register.
+codegen_emit_slot_to_physical:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movl    %esi, %r9d
+    movl    $0x4c, %edi
+    cmpl    $8, %r9d
+    jb      1f
+    orl     $0x01, %edi
+1:
+    call    emit8
+    movl    $0x89, %edi
+    call    emit8
+    andl    $7, %r9d
+    leal    0xc0(%r9,%r8,8), %edi
+    call    emit8
+    addq    $8, %rsp
+    ret
+
+# EDI=cache slot, RSI=one-based variable ID.
+codegen_emit_load_variable_slot:
+    pushq   %r12
+    pushq   %r13
+    subq    $8, %rsp
+    movl    %edi, %r12d
+    movq    %rsi, %r13
+    movq    %r13, %rdi
+    call    um_lookup_promoted_variable
+    testl   %eax, %eax
+    jz      1f
+    movl    %eax, %edi
+    movl    %r12d, %esi
+    call    codegen_emit_physical_to_slot
+    jmp     2f
+1:
+    movq    %r13, %rsi
+    decq    %rsi
+    shlq    $3, %rsi
+    movl    %r12d, %edi
+    call    codegen_emit_load_slot
+2:
+    addq    $8, %rsp
+    popq    %r13
+    popq    %r12
+    ret
+
+# EDI=cache slot, RSI=one-based variable ID.
+codegen_emit_store_variable_slot:
+    pushq   %r12
+    pushq   %r13
+    subq    $8, %rsp
+    movl    %edi, %r12d
+    movq    %rsi, %r13
+    movq    %r13, %rdi
+    call    um_lookup_promoted_variable
+    testl   %eax, %eax
+    jz      1f
+    movl    %r12d, %edi
+    movl    %eax, %esi
+    call    codegen_emit_slot_to_physical
+    jmp     2f
+1:
+    movq    %r13, %rsi
+    decq    %rsi
+    shlq    $3, %rsi
+    movl    %r12d, %edi
+    call    codegen_emit_store_slot
+2:
+    addq    $8, %rsp
+    popq    %r13
+    popq    %r12
+    ret
+
+# EDI=generated physical register. Emit xor reg,reg.
+codegen_emit_zero_physical:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movl    $0x48, %edi
+    cmpl    $8, %r8d
+    jb      1f
+    orl     $0x05, %edi
+1:
+    call    emit8
+    movl    $0x31, %edi
+    call    emit8
+    andl    $7, %r8d
+    leal    0xc0(%r8,%r8,8), %edi
+    call    emit8
+    addq    $8, %rsp
+    ret
+
+# Initialize every permanently promoted variable to the data tape's zero value.
+codegen_emit_global_register_initializers:
+    pushq   %r12
+    xorq    %r12, %r12
+1:
+    cmpq    um_regalloc_count(%rip), %r12
+    jae     2f
+    leaq    um_regalloc_registers(%rip), %rax
+    movzbl  (%rax,%r12), %edi
+    call    codegen_emit_zero_physical
+    incq    %r12
+    jmp     1b
+2:
+    popq    %r12
+    ret
+
+codegen_emit_rax_to_slot:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movl    $0x49, %edi
+    call    emit8
+    movl    $0x89, %edi
+    call    emit8
+    leal    0xc0(%r8), %edi
+    call    emit8
+    addq    $8, %rsp
+    ret
+
+codegen_emit_slot_to_rdi:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movl    $0x4c, %edi
+    call    emit8
+    movl    $0x89, %edi
+    call    emit8
+    leal    0xc7(,%r8,8), %edi
+    call    emit8
+    addq    $8, %rsp
+    ret
+
+codegen_emit_test_slot:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movl    $0x4d, %edi
+    call    emit8
+    movl    $0x85, %edi
+    call    emit8
+    leal    0xc0(%r8,%r8,8), %edi
+    call    emit8
+    addq    $8, %rsp
+    ret
+
+# EDI=lower slot, ESI=top slot.
+codegen_emit_add_slots:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movl    %esi, %r9d
+    movl    $0x4d, %edi
+    call    emit8
+    movl    $0x01, %edi
+    call    emit8
+    leal    0xc0(%r8,%r9,8), %edi
+    call    emit8
+    addq    $8, %rsp
+    ret
+
+codegen_emit_mul_slots:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movl    %esi, %r9d
+    movl    $0x4d, %edi
+    call    emit8
+    movl    $0x0f, %edi
+    call    emit8
+    movl    $0xaf, %edi
+    call    emit8
+    leal    0xc0(%r9,%r8,8), %edi
+    call    emit8
+    addq    $8, %rsp
+    ret
+
+codegen_emit_neg_slot:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movl    $0x49, %edi
+    call    emit8
+    movl    $0xf7, %edi
+    call    emit8
+    leal    0xd8(%r8), %edi
+    call    emit8
+    addq    $8, %rsp
+    ret
+
+# EDI=slot, ESI=shift amount.
+codegen_emit_shl_slot:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movl    %esi, %r9d
+    movl    $0x49, %edi
+    call    emit8
+    movl    $0xc1, %edi
+    call    emit8
+    leal    0xe0(%r8), %edi
+    call    emit8
+    movl    %r9d, %edi
+    call    emit8
+    addq    $8, %rsp
+    ret
+
+codegen_emit_zero_slot:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movl    $0x4d, %edi
+    call    emit8
+    movl    $0x31, %edi
+    call    emit8
+    leal    0xc0(%r8,%r8,8), %edi
+    call    emit8
+    addq    $8, %rsp
+    ret
+
+# EDI=slot, RSI=constant.  RAX is a generated scratch register, never cached.
+codegen_emit_add_const_slot:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movq    %rsi, %r9
+    movsbq  %r9b, %rax
+    cmpq    %r9, %rax
+    jne     .Lcache_add_const_32
+    movl    $0x49, %edi
+    call    emit8
+    movl    $0x83, %edi
+    call    emit8
+    leal    0xc0(%r8), %edi
+    call    emit8
+    movsbl  %r9b, %edi
+    call    emit8
+    jmp     .Lcache_add_const_return
+.Lcache_add_const_32:
+    movslq  %r9d, %rax
+    cmpq    %r9, %rax
+    jne     .Lcache_add_const_wide
+    movl    $0x49, %edi
+    call    emit8
+    movl    $0x81, %edi
+    call    emit8
+    leal    0xc0(%r8), %edi
+    call    emit8
+    movl    %r9d, %edi
+    call    emit32
+    jmp     .Lcache_add_const_return
+.Lcache_add_const_wide:
+    movl    $0x48, %edi
+    call    emit8
+    movl    $0xb8, %edi
+    call    emit8
+    movq    %r9, %rdi
+    call    emit64
+    movl    $0x49, %edi
+    call    emit8
+    movl    $0x01, %edi
+    call    emit8
+    leal    0xc0(%r8), %edi
+    call    emit8
+.Lcache_add_const_return:
+    addq    $8, %rsp
+    ret
+
+codegen_emit_mul_const_slot:
+    subq    $8, %rsp
+    movl    %edi, %r8d
+    movq    %rsi, %r9
+    movsbq  %r9b, %rax
+    cmpq    %r9, %rax
+    jne     .Lcache_mul_const_32
+    movl    $0x4d, %edi
+    call    emit8
+    movl    $0x6b, %edi
+    call    emit8
+    leal    0xc0(%r8,%r8,8), %edi
+    call    emit8
+    movsbl  %r9b, %edi
+    call    emit8
+    jmp     .Lcache_mul_const_return
+.Lcache_mul_const_32:
+    movslq  %r9d, %rax
+    cmpq    %r9, %rax
+    jne     .Lcache_mul_const_wide
+    movl    $0x4d, %edi
+    call    emit8
+    movl    $0x69, %edi
+    call    emit8
+    leal    0xc0(%r8,%r8,8), %edi
+    call    emit8
+    movl    %r9d, %edi
+    call    emit32
+    jmp     .Lcache_mul_const_return
+.Lcache_mul_const_wide:
+    movl    $0x48, %edi
+    call    emit8
+    movl    $0xb8, %edi
+    call    emit8
+    movq    %r9, %rdi
+    call    emit64
+    movl    $0x4c, %edi
+    call    emit8
+    movl    $0x0f, %edi
+    call    emit8
+    movl    $0xaf, %edi
+    call    emit8
+    leal    0xc0(,%r8,8), %edi
+    call    emit8
+.Lcache_mul_const_return:
+    addq    $8, %rsp
+    ret
+
 # Lower optimized Um IR to position-independent x86-64 machine code.
 um_codegen_ir:
     pushq   %rbp
@@ -158,21 +685,77 @@ um_codegen_ir:
     pushq   %r13
     pushq   %r14
     pushq   %r15
-    subq    $24, %rsp
+    subq    $40, %rsp
+    movq    lc_ir(%rip), %r12
+    movq    lc_ir_count(%rip), %r13
+    movq    lc_ir_offsets(%rip), %r14
+    movq    $0, -48(%rbp)          # total generated evaluation-stack depth
+    movq    $0, -72(%rbp)          # register-cache value count
+
+    # Reuse the not-yet-populated offset map as a forward target bitmap.  A
+    # target always receives a canonical materialized stack from every edge.
+    xorq    %rax, %rax
+.Lcodegen_clear_targets:
+    cmpq    %r13, %rax
+    ja      .Lcodegen_mark_targets
+    movq    $0, (%r14,%rax,8)
+    incq    %rax
+    jmp     .Lcodegen_clear_targets
+.Lcodegen_mark_targets:
+    movq    $1, (%r14)
+    xorq    %rax, %rax
+.Lcodegen_target_loop:
+    cmpq    %r13, %rax
+    jae     .Lcodegen_targets_done
+    movq    %rax, %rcx
+    shlq    $5, %rcx
+    addq    %r12, %rcx
+    movl    (%rcx), %edx
+    cmpl    $UMIR_JUMP, %edx
+    jne     .Lcodegen_target_direct
+    movq    8(%rcx), %rdx
+    movq    lc_line_ir(%rip), %rsi
+    movq    (%rsi,%rdx,8), %rdx
+    jmp     .Lcodegen_target_set
+.Lcodegen_target_direct:
+    cmpl    $UMIR_JUMP_IR, %edx
+    je      .Lcodegen_target_operand
+    cmpl    $UMIR_SKIP_NONZERO, %edx
+    je      .Lcodegen_target_operand
+    cmpl    $UMIR_SKIP_ZERO, %edx
+    jne     .Lcodegen_target_next
+.Lcodegen_target_operand:
+    movq    8(%rcx), %rdx
+.Lcodegen_target_set:
+    cmpq    %r13, %rdx
+    ja      .Lcodegen_target_next
+    movq    $1, (%r14,%rdx,8)
+.Lcodegen_target_next:
+    incq    %rax
+    jmp     .Lcodegen_target_loop
+.Lcodegen_targets_done:
     # lea r15,[rip+disp32]; the object attaches PC32 to bytes 3..6.
     EMIT8   0x4c
     EMIT8   0x8d
     EMIT8   0x3d
     xorl    %edi, %edi
     call    emit32
-    movq    lc_ir(%rip), %r12
-    movq    lc_ir_count(%rip), %r13
-    movq    lc_ir_offsets(%rip), %r14
-    movq    $0, -48(%rbp)          # generated evaluation-stack depth
+.ifdef UM_WINDOWS_TARGET
+    # A PE entry receives RSP congruent to eight. Align it before raw calls.
+    EMIT8   0x48
+    EMIT8   0x83
+    EMIT8   0xe4
+    EMIT8   0xf0
+.endif
+    call    codegen_emit_global_register_initializers
     xorq    %r15, %r15
 Lcodegen_loop:
     cmpq    %r13, %r15
     jae     Lcodegen_done
+    cmpq    $0, (%r14,%r15,8)
+    je      .Lcodegen_no_target_flush
+    call    codegen_flush_cache
+.Lcodegen_no_target_flush:
     movq    lc_code_length(%rip), %rax
     movq    %rax, (%r14,%r15,8)
     movq    %r15, %rbx
@@ -230,11 +813,10 @@ Lcodegen_loop:
     jmp     Lcodegen_fail
 
 Lcodegen_const:
-    EMIT8   0x48
-    EMIT8   0xb8
-    movq    8(%rbx), %rdi
-    call    emit64
-    EMIT8   0x50
+    call    codegen_prepare_producer
+    movl    %eax, %edi
+    movq    8(%rbx), %rsi
+    call    codegen_emit_move_imm_slot
     incq    -48(%rbp)
     jmp     Lcodegen_next
 Lcodegen_load:
@@ -243,17 +825,14 @@ Lcodegen_load:
     jbe     1f
     movq    %r11, lc_max_variable(%rip)
 1:
-    decq    %r11
-    shlq    $3, %r11
-    EMIT8   0x49
-    EMIT8   0x8b
-    EMIT8   0x87
-    movl    %r11d, %edi
-    call    emit32
-    EMIT8   0x50
+    call    codegen_prepare_producer
+    movl    %eax, %edi
+    movq    %r11, %rsi
+    call    codegen_emit_load_variable_slot
     incq    -48(%rbp)
     jmp     Lcodegen_next
 Lcodegen_read:
+    call    codegen_flush_cache
     testq   $1, -48(%rbp)
     jz      1f
     # Keep RSP 16-byte aligned at the generated System V call site.
@@ -271,26 +850,27 @@ Lcodegen_read:
     EMIT8   0xc4
     EMIT8   0x08
 2:
-    EMIT8   0x50
+    call    codegen_prepare_producer
+    movl    %eax, %edi
+    call    codegen_emit_rax_to_slot
     incq    -48(%rbp)
     jmp     Lcodegen_next
 Lcodegen_add:
-    EMIT8   0x59
-    EMIT8   0x58
-    EMIT8   0x48
-    EMIT8   0x01
-    EMIT8   0xc8
-    EMIT8   0x50
+    call    codegen_ensure_two
+    movq    -72(%rbp), %rax
+    leal    -2(%rax), %edi
+    leal    -1(%rax), %esi
+    call    codegen_emit_add_slots
+    decq    -72(%rbp)
     decq    -48(%rbp)
     jmp     Lcodegen_next
 Lcodegen_mul:
-    EMIT8   0x59
-    EMIT8   0x58
-    EMIT8   0x48
-    EMIT8   0x0f
-    EMIT8   0xaf
-    EMIT8   0xc1
-    EMIT8   0x50
+    call    codegen_ensure_two
+    movq    -72(%rbp), %rax
+    leal    -2(%rax), %edi
+    leal    -1(%rax), %esi
+    call    codegen_emit_mul_slots
+    decq    -72(%rbp)
     decq    -48(%rbp)
     jmp     Lcodegen_next
 Lcodegen_store:
@@ -299,18 +879,18 @@ Lcodegen_store:
     jbe     2f
     movq    %r11, lc_max_variable(%rip)
 2:
-    decq    %r11
-    shlq    $3, %r11
-    EMIT8   0x58
-    EMIT8   0x49
-    EMIT8   0x89
-    EMIT8   0x87
-    movl    %r11d, %edi
-    call    emit32
+    call    codegen_ensure_one
+    movq    -72(%rbp), %rax
+    leal    -1(%rax), %edi
+    movq    %r11, %rsi
+    call    codegen_emit_store_variable_slot
+    decq    -72(%rbp)
     decq    -48(%rbp)
     jmp     Lcodegen_next
 Lcodegen_print_int:
-    EMIT8   0x5f
+    call    codegen_consume_top
+    movl    %eax, %edi
+    call    codegen_emit_slot_to_rdi
     decq    -48(%rbp)
     testq   $1, -48(%rbp)
     jz      3f
@@ -330,7 +910,9 @@ Lcodegen_print_int:
 4:
     jmp     Lcodegen_next
 Lcodegen_print_char:
-    EMIT8   0x5f
+    call    codegen_consume_top
+    movl    %eax, %edi
+    call    codegen_emit_slot_to_rdi
     decq    -48(%rbp)
     testq   $1, -48(%rbp)
     jz      5f
@@ -357,6 +939,7 @@ Lcodegen_jump_line:
 Lcodegen_jump_ir:
     movq    8(%rbx), %rsi
 Lcodegen_emit_jump:
+    call    codegen_flush_cache
     movq    lc_code_length(%rip), %rdx
     pushq   %rdx
     pushq   %rsi
@@ -369,11 +952,10 @@ Lcodegen_emit_jump:
     call    record_fixup
     jmp     Lcodegen_next
 Lcodegen_skip_nonzero:
-    EMIT8   0x58
+    call    codegen_consume_top
+    movl    %eax, %edi
+    call    codegen_emit_test_slot
     decq    -48(%rbp)
-    EMIT8   0x48
-    EMIT8   0x85
-    EMIT8   0xc0
     movq    lc_code_length(%rip), %rax
     movq    %rax, -56(%rbp)
     EMIT8   0x0f
@@ -401,11 +983,10 @@ Lcodegen_skip_nonzero:
     call    emit_pgo_increment
     jmp     Lcodegen_next
 Lcodegen_skip_zero:
-    EMIT8   0x58
+    call    codegen_consume_top
+    movl    %eax, %edi
+    call    codegen_emit_test_slot
     decq    -48(%rbp)
-    EMIT8   0x48
-    EMIT8   0x85
-    EMIT8   0xc0
     movq    lc_code_length(%rip), %rax
     movq    %rax, -56(%rbp)
     EMIT8   0x0f
@@ -433,7 +1014,9 @@ Lcodegen_skip_zero:
     call    emit_pgo_increment
     jmp     Lcodegen_next
 Lcodegen_exit:
-    EMIT8   0x5f
+    call    codegen_consume_top
+    movl    %eax, %edi
+    call    codegen_emit_slot_to_rdi
     decq    -48(%rbp)
     testq   $1, -48(%rbp)
     jz      7f
@@ -459,64 +1042,57 @@ Lcodegen_exit:
     call    emit_runtime_call
     jmp     Lcodegen_next
 Lcodegen_drop:
+    cmpq    $0, -72(%rbp)
+    je      .Lcodegen_drop_spilled
+    decq    -72(%rbp)
+    jmp     .Lcodegen_drop_done
+.Lcodegen_drop_spilled:
     EMIT8   0x48
     EMIT8   0x83
     EMIT8   0xc4
     EMIT8   0x08
+.Lcodegen_drop_done:
     decq    -48(%rbp)
     jmp     Lcodegen_next
 Lcodegen_neg:
-    EMIT8   0x48
-    EMIT8   0xf7
-    EMIT8   0x1c
-    EMIT8   0x24
+    call    codegen_ensure_one
+    movq    -72(%rbp), %rax
+    leal    -1(%rax), %edi
+    call    codegen_emit_neg_slot
     jmp     Lcodegen_next
 Lcodegen_shl:
-    EMIT8   0x48
-    EMIT8   0xc1
-    EMIT8   0x24
-    EMIT8   0x24
-    movq    8(%rbx), %rdi
-    call    emit8
+    call    codegen_ensure_one
+    movq    -72(%rbp), %rax
+    leal    -1(%rax), %edi
+    movl    8(%rbx), %esi
+    call    codegen_emit_shl_slot
     jmp     Lcodegen_next
 Lcodegen_zero:
-    EMIT8   0x48
-    EMIT8   0xc7
-    EMIT8   0x04
-    EMIT8   0x24
-    xorl    %edi, %edi
-    call    emit32
+    call    codegen_ensure_one
+    movq    -72(%rbp), %rax
+    leal    -1(%rax), %edi
+    call    codegen_emit_zero_slot
     jmp     Lcodegen_next
 Lcodegen_add_const:
-    EMIT8   0x48
-    EMIT8   0xb8
-    movq    8(%rbx), %rdi
-    call    emit64
-    EMIT8   0x48
-    EMIT8   0x01
-    EMIT8   0x04
-    EMIT8   0x24
+    call    codegen_ensure_one
+    movq    -72(%rbp), %rax
+    leal    -1(%rax), %edi
+    movq    8(%rbx), %rsi
+    call    codegen_emit_add_const_slot
     jmp     Lcodegen_next
 Lcodegen_mul_const:
-    EMIT8   0x48
-    EMIT8   0xb8
-    movq    8(%rbx), %rdi
-    call    emit64
-    EMIT8   0x48
-    EMIT8   0x0f
-    EMIT8   0xaf
-    EMIT8   0x04
-    EMIT8   0x24
-    EMIT8   0x48
-    EMIT8   0x89
-    EMIT8   0x04
-    EMIT8   0x24
+    call    codegen_ensure_one
+    movq    -72(%rbp), %rax
+    leal    -1(%rax), %edi
+    movq    8(%rbx), %rsi
+    call    codegen_emit_mul_const_slot
 Lcodegen_next:
     cmpq    $0, lc_failed(%rip)
     jne     Lcodegen_fail
     incq    %r15
     jmp     Lcodegen_loop
 Lcodegen_done:
+    call    codegen_flush_cache
     movq    lc_code_length(%rip), %rax
     movq    %rax, (%r14,%r13,8)
     xorl    %eax, %eax
@@ -524,7 +1100,7 @@ Lcodegen_done:
 Lcodegen_fail:
     movl    $1, %eax
 Lcodegen_return:
-    addq    $24, %rsp
+    addq    $40, %rsp
     popq    %r15
     popq    %r14
     popq    %r13
