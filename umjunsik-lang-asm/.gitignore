@@ -1,0 +1,6 @@
+/build/
+/work/
+/outputs/
+/*.o
+/*.umpgo
+.DS_Store
